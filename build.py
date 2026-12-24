@@ -3,20 +3,25 @@
 
 Popularity and dub languages: JustWatch India. Sex & Nudity votes: IMDb's parents guide through api.tiffara.com
 (the service Stremio Origin uses for the same thing). Names and posters: Cinemeta. It lists titles only, no videos.
-Run daily by .github/workflows/daily.yml. A row that comes out too short keeps yesterday's version.
+Run daily by .github/workflows/daily.yml. It remembers every list page in lists.json and re-reads only the first ones and a slice of the rest,
+so a run is small, and rows still rebuild when JustWatch refuses. A row that comes out too short keeps its last version.
 """
-import concurrent.futures as cf, datetime as dt, json, os, random, sys, time, urllib.request, urllib.error
+import concurrent.futures as cf, datetime as dt, io, json, os, random, socket, sys, threading, time, urllib.request, urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT, CACHE = os.path.join(HERE, 'docs'), os.path.join(HERE, 'cache.json')
 TODAY = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).date()
-ROW, MIN_ROW = 40, 5
+PAGE, MIN_ROW = 100, 5      # a row has as many pages as it needs; Stremio asks for the next while scrolling
+SITE = 'https://helloritesh1.github.io/family-home-rows'
 GQL = '''query P($f:TitleFilter,$n:Int!,$a:String){popularTitles(country:IN,filter:$f,first:$n,after:$a,sortBy:POPULAR){
 pageInfo{endCursor hasNextPage} edges{node{objectType content(country:IN,language:"en"){title originalTitle originalReleaseYear
 ageCertification productionCountries externalIds{imdbId} genres{shortName} scoring{imdbScore imdbVotes}}
-offers(country:IN,platform:WEB){monetizationType audioLanguages}}}}}'''
+offers(country:IN,platform:WEB){monetizationType audioLanguages package{clearName}}}}}}'''
 GENRES = {'action', 'thriller', 'comedy', 'romance', 'drama'}   # no title twice: skip those already in another of these
 ADULT = {'A', 'R', 'NC-17', '18', '18+', 'TV-MA', 'S', 'X', 'R18+'}
+
+_all = socket.getaddrinfo      # IPv4 first: on a network with broken IPv6 every request would wait for a timeout
+socket.getaddrinfo = lambda *a, **k: sorted(_all(*a, **k), key=lambda x: x[0] != socket.AF_INET)
 
 
 def get(url, body=None, tries=5):
@@ -48,36 +53,99 @@ def south(t, info=None):
     return t['script'] or (info or {}).get('lang') in ('tam', 'tel', 'kan', 'mal')
 
 
-def popular(want, pages, **where):
-    """Titles in JustWatch's popularity order that pass want()."""
-    out, after = [], None
-    for _ in range(pages):
-        d = get('https://apis.justwatch.com/graphql', {'query': GQL, 'variables': {'f': where, 'n': 60, 'a': after}})
+CUT = []
+LISTS = os.path.join(HERE, 'lists.json')
+CHECK_FOR = int(os.environ.get('CHECK_FOR', 1200))   # seconds a run may spend checking titles; the next run goes on
+SLICE = 25      # older pages re-read per run; with the first pages that is about 40 requests, not 160
+PAGES = json.load(open(LISTS)) if os.path.exists(LISTS) else {}     # every page read so far, kept between runs
+NOW = time.time()
+DUE = set(sorted((k for k, p in PAGES.items() if p['at'] < NOW - 20 * 3600), key=lambda k: PAGES[k]['at'])[:SLICE])
+
+
+def page(where, after):
+    """One page of a list. Read again when it is near the top, or due; when JustWatch refuses, the saved one serves."""
+    key = json.dumps([where, after], sort_keys=True)
+    old = PAGES.get(key)
+    live = not after or after in ('MTAw', 'MjAw') and list(where) == ['objectTypes']      # top 300 of the plain popular lists
+    if old and (old['at'] > NOW - 3 * 3600 or CUT or not live and key not in DUE):
+        return old
+    if CUT:
+        raise RuntimeError('not read yet, and JustWatch is refusing')
+    time.sleep(1.5)     # it answers 429 when asked faster than this for long
+    try:
+        d = get('https://apis.justwatch.com/graphql', {'query': GQL, 'variables': {'f': where, 'n': 100, 'a': after}})
         if not d.get('data'):
             raise RuntimeError(str(d)[:300])
-        p = d['data']['popularTitles']
-        for e in p['edges']:
-            c = e['node']['content']
-            t = {'id': (c['externalIds'] or {}).get('imdbId'), 'kind': 'movie' if e['node']['objectType'] == 'MOVIE' else 'series',
-                 'title': c['title'], 'script': south_script(c['originalTitle'] or ''), 'year': c['originalReleaseYear'], 'cert': c['ageCertification'] or '',
-                 'from': c['productionCountries'] or [], 'genres': [g['shortName'] for g in c['genres']],
-                 'score': (c['scoring'] or {}).get('imdbScore') or 0, 'votes': (c['scoring'] or {}).get('imdbVotes') or 0,
-                 'hindi': any('hi' in (o['audioLanguages'] or []) for o in e['node']['offers']),
-                 'out': any(o['monetizationType'] != 'CINEMA' for o in e['node']['offers'])}
-            # A floor on IMDb votes drops unreleased films and obscure ones nobody has rated for nudity either.
-            floor = 500 if t['kind'] == 'movie' else 30 if made_in(t, 'KR', 'CN', 'TW', 'HK', 'JP') else 200
-            if (t['id'] or '').startswith('tt') and t['out'] and t['votes'] >= floor and (t['year'] or 9999) <= TODAY.year and want(t):
-                out.append(t)
-        time.sleep(0.7)
-        after = p['pageInfo']['endCursor']
-        if not p['pageInfo']['hasNextPage']:
+    except Exception as e:
+        CUT.append(f'{key}: {e}')       # stop asking for this run
+        if old:
+            return old
+        raise
+    p = d['data']['popularTitles']
+    PAGES[key] = {'at': round(time.time()), 'next': p['pageInfo']['endCursor'] if p['pageInfo']['hasNextPage'] else None,
+                  'titles': [t for t in map(title, p['edges']) if t]}
+    with open(LISTS, 'w') as f:
+        json.dump(PAGES, f, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
+    return PAGES[key]
+
+
+def service(name):
+    """'Amazon Prime Video with Ads' and 'Sonyliv Amazon Channel' are the same places as the plain names."""
+    for end in (' Free with Ads', ' with Ads', ' Amazon Channel', ' Apple TV Channel'):
+        name = name.removesuffix(end)
+    return {'Sonyliv': 'Sony Liv', 'Amazon Prime Video': 'Prime Video', 'Amazon MX Player': 'MX Player'}.get(name, name)
+
+
+def title(e):
+    """What we need of a JustWatch entry; None when it can not be in any row."""
+    c = e['node']['content']
+    on = sorted({service(o['package']['clearName']) for o in e['node']['offers'] if 'hi' in (o['audioLanguages'] or [])})
+    t = {'id': (c['externalIds'] or {}).get('imdbId'), 'kind': 'movie' if e['node']['objectType'] == 'MOVIE' else 'series',
+         'title': c['title'], 'script': south_script(c['originalTitle'] or ''), 'year': c['originalReleaseYear'], 'cert': c['ageCertification'] or '',
+         'from': c['productionCountries'] or [], 'genres': [g['shortName'] for g in c['genres']],
+         'score': (c['scoring'] or {}).get('imdbScore') or 0, 'votes': (c['scoring'] or {}).get('imdbVotes') or 0,
+         'on': on, 'hindi': bool(on)}
+    # A floor on IMDb votes drops unreleased films and obscure ones nobody has rated for nudity either.
+    floor = 500 if t['kind'] == 'movie' else 30 if made_in(t, 'KR', 'CN', 'TW', 'HK', 'JP') else 200
+    # No Hindi dub listed: only an Indian title can still be in Hindi, which its spoken language settles later.
+    if (t['id'] or '').startswith('tt') and any(o['monetizationType'] != 'CINEMA' for o in e['node']['offers']) \
+            and (t['hindi'] or 'IN' in t['from'] and not t['script']) and t['votes'] >= floor and (t['year'] or 9999) <= TODAY.year:
+        return t
+
+
+def popular(want, pages, **where):
+    """Titles in JustWatch's popularity order that pass want()."""
+    out, after = {}, None
+    for _ in range(pages):
+        try:
+            p = page(where, after)
+        except Exception:
+            if out:
+                break
+            raise
+        for t in p['titles']:
+            if want(t):
+                out.setdefault(t['id'], t)
+        after = p['next']
+        if not after:
             break
-    return out
+    return list(out.values())
+
+
+_turn, _last = threading.Lock(), [0.0]
+
+
+def imdb(path):
+    """api.tiffara.com, at most about 3.5 requests a second: it refuses more."""
+    with _turn:
+        time.sleep(max(0, _last[0] + 0.28 - time.time()))
+        _last[0] = time.time()
+    return get('https://api.tiffara.com/titles/' + path)
 
 
 def nudity(tt):
     """[none, mild, moderate, severe] votes for sex and nudity; [] when nobody voted."""
-    for c in get(f'https://api.tiffara.com/titles/{tt}/parentsGuide').get('parentsGuide', []):
+    for c in imdb(f'{tt}/parentsGuide').get('parentsGuide', []):
         if c['category'] == 'SEXUAL_CONTENT':
             v = {b['severityLevel']: b.get('voteCount', 0) for b in c.get('severityBreakdowns', [])}
             return [v.get(k, 0) for k in ('none', 'mild', 'moderate', 'severe')]
@@ -100,7 +168,7 @@ def language(t):
     """First spoken language of an Indian title whose original title is written in Latin letters (RRR, K.G.F)."""
     if 'IN' not in t['from'] or t['script']:
         return ''
-    langs = get(f"https://api.tiffara.com/titles/{t['id']}").get('spokenLanguages') or []
+    langs = imdb(t['id']).get('spokenLanguages') or []
     return langs[0]['code'] if langs else ''
 
 
@@ -117,9 +185,11 @@ def country_ok(t, info, rid):
 
 
 def language_ok(t, info, rid):
-    """South Indian titles need Hindi audio in every row; their own rows hold nothing else, the Hindi rows none."""
+    """Every row needs Hindi: a dub named by a service, or a title made in Hindi. South Indian titles have their own rows."""
+    if not t['hindi'] and info.get('lang') != 'hin':
+        return False
     if south(t, info):
-        return t['hindi'] and rid not in ('hindi-movies', 'hindi-series')
+        return rid not in ('hindi-movies', 'hindi-series')
     return rid not in ('south-movies', 'south-series')
 
 
@@ -136,18 +206,19 @@ def rows():
     S, M = ['SHOW'], ['MOVIE']
     good = lambda t: t['score'] >= 7.2 and t['votes'] >= 5000 and live(t)
     return [
-        ('today-movies', 'movie', 'Popular in India today', lambda: popular(yes, 3, objectTypes=M)),
-        ('today-series', 'series', 'Popular in India today', lambda: popular(live, 3, objectTypes=S)),
-        ('picks-movies', 'movie', "Today's picks", lambda: shuffled(popular(good, 10, objectTypes=M))),
-        ('picks-series', 'series', "Today's picks", lambda: shuffled(popular(good, 10, objectTypes=S))),
-        ('south-movies', 'movie', 'South Indian in Hindi', lambda: popular(lambda t: t['hindi'] and made_in(t, 'IN'), 8, objectTypes=M, productionCountries=['IN'])),
-        ('south-series', 'series', 'South Indian in Hindi', lambda: popular(lambda t: t['hindi'] and live(t) and made_in(t, 'IN') and (t['script'] or t['title'].isascii()), 30, objectTypes=S, productionCountries=['IN'])),
+        ('today-movies', 'movie', 'Popular in India today', lambda: popular(yes, 15, objectTypes=M)),
+        ('today-series', 'series', 'Popular in India today', lambda: popular(live, 15, objectTypes=S)),
+        ('picks-movies', 'movie', "Today's picks", lambda: shuffled(popular(good, 15, objectTypes=M))),
+        ('picks-series', 'series', "Today's picks", lambda: shuffled(popular(good, 15, objectTypes=S))),
+        ('south-movies', 'movie', 'South Indian in Hindi', lambda: popular(lambda t: t['hindi'] and made_in(t, 'IN'), 18, objectTypes=M, productionCountries=['IN'])),
+        ('south-series', 'series', 'South Indian in Hindi', lambda: popular(lambda t: t['hindi'] and live(t) and made_in(t, 'IN') and (t['script'] or t['title'].isascii()), 18, objectTypes=S, productionCountries=['IN'])),
         ('k-hindi', 'series', 'K-Drama in Hindi', lambda: popular(lambda t: t['hindi'] and live(t) and made_in(t, 'KR'), 12, objectTypes=S, productionCountries=['KR'])),
         ('c-hindi', 'series', 'C-Drama in Hindi', lambda: popular(lambda t: t['hindi'] and live(t) and made_in(t, 'CN', 'TW', 'HK'), 8, objectTypes=S, productionCountries=['CN', 'TW', 'HK'])),
-        ('anime-hindi', 'series', 'Anime in Hindi', lambda: popular(lambda t: t['hindi'] and 'ani' in t['genres'] and made_in(t, 'JP'), 6, objectTypes=S, productionCountries=['JP'])),
-        ('hindi-series', 'series', 'Hindi series', lambda: popular(lambda t: t['hindi'] and live(t) and made_in(t, 'IN'), 4, objectTypes=S, productionCountries=['IN'])),
-        ('hindi-movies', 'movie', 'Hindi movies', lambda: popular(lambda t: t['hindi'] and made_in(t, 'IN'), 4, objectTypes=M, productionCountries=['IN'])),
-        ('world-hindi', 'movie', 'Hollywood in Hindi', lambda: popular(lambda t: t['hindi'] and made_in(t, 'US', 'GB'), 6, objectTypes=M, productionCountries=['US', 'GB'])),
+        ('anime-hindi', 'series', 'Anime in Hindi', lambda: popular(lambda t: t['hindi'] and 'ani' in t['genres'] and made_in(t, 'JP'), 10, objectTypes=S, productionCountries=['JP'])),
+        ('hindi-series', 'series', 'Hindi series', lambda: popular(lambda t: live(t) and made_in(t, 'IN'), 18, objectTypes=S, productionCountries=['IN'])),
+        ('hindi-movies', 'movie', 'Hindi movies', lambda: popular(lambda t: made_in(t, 'IN'), 18, objectTypes=M, productionCountries=['IN'])),
+        ('world-hindi', 'movie', 'Hollywood in Hindi', lambda: popular(lambda t: t['hindi'] and made_in(t, 'US', 'GB'), 15, objectTypes=M, productionCountries=['US', 'GB'])),
+        ('world-hindi-series', 'series', 'Hollywood in Hindi', lambda: popular(lambda t: t['hindi'] and live(t) and made_in(t, 'US', 'GB'), 12, objectTypes=S, productionCountries=['US', 'GB'])),
         ('action', 'movie', 'Action movies', lambda: popular(genre('act'), 8, objectTypes=M, genres=['act'])),
         ('thriller', 'movie', 'Thriller movies', lambda: popular(genre('trl'), 8, objectTypes=M, genres=['trl'])),
         ('comedy', 'movie', 'Comedy movies', lambda: popular(genre('cmy'), 8, objectTypes=M, genres=['cmy'])),
@@ -159,7 +230,41 @@ def rows():
 def shuffled(ts):
     """A different selection every day, the same one all day."""
     random.Random(TODAY.isoformat()).shuffle(ts)
-    return ts[:90]
+    return ts
+
+
+def tagged(m):
+    """The poster with a 'Hindi audio' tag drawn on it, made once per title. Without Pillow: the plain poster."""
+    file = os.path.join(OUT, 'poster', m['id'] + '.jpg')
+    if os.environ.get('PLAIN_POSTERS'):       # test runs off the main branch
+        return m['poster']
+    if not os.path.exists(file):
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            with urllib.request.urlopen(urllib.request.Request(m['poster'], headers={'User-Agent': 'Mozilla/5.0 (home-rows)'}), timeout=25) as r:
+                im = Image.open(io.BytesIO(r.read())).convert('RGB')
+            im = im.resize((300, round(im.height * 300 / im.width)))
+            pen, font = ImageDraw.Draw(im, 'RGBA'), ImageFont.load_default(26)
+            wide = pen.textlength('Hindi audio', font=font)
+            pen.rounded_rectangle((10, 10, 34 + wide, 50), 12, fill=(12, 12, 20, 225), outline=(255, 255, 255, 90))
+            pen.text((22, 30), 'Hindi audio', font=font, fill='white', anchor='lm')
+            os.makedirs(os.path.dirname(file), exist_ok=True)
+            im.save(file, quality=78, optimize=True)
+        except Exception:
+            return m['poster']
+    return f"{SITE}/poster/{m['id']}.jpg"
+
+
+def write_row(kind, rid, metas):
+    """First page at <row>.json, the next at <row>/skip=100.json and so on, ending with an empty one."""
+    write(f'catalog/{kind}/{rid}.json', {'metas': metas[:PAGE]})
+    n = PAGE
+    while n - PAGE < len(metas):
+        write(f'catalog/{kind}/{rid}/skip={n}.json', {'metas': metas[n:n + PAGE]})
+        n += PAGE
+    while os.path.exists(old := os.path.join(OUT, f'catalog/{kind}/{rid}/skip={n}.json')):
+        os.remove(old)
+        n += PAGE
 
 
 def write(path, data):
@@ -169,10 +274,16 @@ def write(path, data):
         json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
 
 
+def save(cache):
+    with open(CACHE, 'w') as f:
+        json.dump(cache, f, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
+
+
 def main():
+    T0 = time.time()
     cache = json.load(open(CACHE)) if os.path.exists(CACHE) else {}
     spec, report, failed = rows(), [], []
-    with cf.ThreadPoolExecutor(2) as pool:
+    with cf.ThreadPoolExecutor(1) as pool:
         jobs = {r[0]: pool.submit(r[3]) for r in spec}
     found = {}
     for rid, *_ in spec:
@@ -181,11 +292,15 @@ def main():
         except Exception as e:
             failed.append(f'{rid}: {e}')
             found[rid] = []
-    titles = {t['id']: t for r, ts in found.items() for t in ts[:400 if r == 'south-series' else 200]}
+    print('lists ready:', len(PAGES), 'pages,', sum(p['at'] >= NOW for p in PAGES.values()), 'read now,', round(time.time() - T0), 's', flush=True)
+    deep = max(map(len, found.values()), default=0)     # the top of every row first
+    titles = {ts[n]['id']: ts[n] for n in range(deep) for ts in found.values() if n < len(ts)}
 
     def look(tt):
         old = cache.get(tt)
         if old and old.get('v') == 3 and (TODAY - dt.date.fromisoformat(old['day'])).days < 20 + int(tt[-1]):   # spread the re-checks out
+            return tt, old
+        if time.time() - T0 > CHECK_FOR:
             return tt, old
         try:
             votes = old['nudity'] if old and old.get('v') == 2 else nudity(tt)
@@ -194,10 +309,13 @@ def main():
         except Exception as e:
             return tt, old      # None: not checked, so not shown
     with cf.ThreadPoolExecutor(8) as pool:
-        for tt, info in pool.map(look, titles):
+        for n, (tt, info) in enumerate(pool.map(look, titles)):
             if info:
                 cache[tt] = info
+            if n % 200 == 199:
+                save(cache)
 
+    print('titles checked', round(time.time() - T0), 's', flush=True)
     names, seen = {}, set()
     for rid, kind, name, _ in spec:
         metas, blocked = [], []
@@ -208,33 +326,36 @@ def main():
             if not clean(t['cert'], info['nudity'], censored(t)):
                 blocked.append(t['title'])
             elif info['meta'].get('name') and info['meta'].get('poster'):
-                metas.append({'id': t['id'], 'type': kind, **{k: v for k, v in info['meta'].items() if k != 'country'}})
-            if len(metas) == ROW:
-                break
+                where = 'Hindi audio on ' + ', '.join(t['on'][:3]) if t['on'] else 'Made in Hindi'
+                metas.append({'id': t['id'], 'type': kind, **{k: v for k, v in info['meta'].items() if k != 'country'},
+                              'description': where + '. ' + info['meta'].get('description', '')})
         if rid in GENRES:
             seen.update(m['id'] for m in metas)
-        file = f'catalog/{kind}/{rid}.json'
-        if len(metas) >= MIN_ROW:
-            write(file, {'metas': metas})
-        elif not os.path.exists(os.path.join(OUT, file)):
-            write(file, {'metas': metas})
+        with cf.ThreadPoolExecutor(12) as pool:
+            for m, p in zip(metas, pool.map(tagged, metas)):
+                m['poster'] = p
+        if len(metas) >= MIN_ROW or not os.path.exists(os.path.join(OUT, f'catalog/{kind}/{rid}.json')):
+            write_row(kind, rid, metas)
         report.append({'row': name, 'kind': kind, 'shown': [m['name'] for m in metas], 'blocked': blocked})
-        names[rid] = {'type': kind, 'id': rid, 'name': name}
+        names[rid] = {'type': kind, 'id': rid, 'name': name, 'extra': [{'name': 'skip'}]}
     write('manifest.json', {
-        'id': 'home.rows.hindi.family', 'version': '1.0.0', 'name': 'Family Home Rows',
-        'description': 'Popular in India, refreshed daily. Hindi rows list titles with a Hindi dub; titles with nudity are left out. Lists only, no videos.',
+        'id': 'home.rows.hindi.family', 'version': '1.1.0', 'name': 'Family Home Rows',
+        'description': 'Popular in India, refreshed daily. Every title has Hindi audio on an Indian streaming service or was made in Hindi; titles with nudity are left out. Lists only, no videos.',
         'resources': ['catalog'], 'types': ['movie', 'series'], 'idPrefixes': ['tt'], 'catalogs': list(names.values())})
     open(os.path.join(OUT, '.nojekyll'), 'w').close()
-    keep = {k: v for k, v in cache.items() if (TODAY - dt.date.fromisoformat(v['day'])).days < 90}
-    json.dump(keep, open(CACHE, 'w'), ensure_ascii=False, separators=(',', ':'), sort_keys=True)
+    save({k: v for k, v in cache.items() if (TODAY - dt.date.fromisoformat(v['day'])).days < 90})
     json.dump(report, open(os.path.join(HERE, 'report.json'), 'w'), ensure_ascii=False, indent=1)
     for r in report:
         print(f"{r['row']:24}{r['kind']:7} shown {len(r['shown']):3}  left out {len(r['blocked'])}")
     for f in failed:
         print('FAILED', f)
     print('titles', len(titles), 'checked', sum(t in cache for t in titles))
-    if sum(len(r['shown']) >= MIN_ROW for r in report) < len(report) // 2:
-        sys.exit('most rows failed')
+    for c in CUT:
+        print('REFUSED, used the saved lists:', c)
+    fresh = max((p['at'] for p in PAGES.values()), default=0)
+    print('newest list', round((time.time() - fresh) / 3600, 1), 'hours old, oldest', round((time.time() - min((p['at'] for p in PAGES.values()), default=0)) / 86400, 1), 'days')
+    if failed or time.time() - fresh > 3 * 86400:     # the workflow tries again, and GitHub reports it if that fails too
+        sys.exit(1)
 
 
 if __name__ == '__main__':

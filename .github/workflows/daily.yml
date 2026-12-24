@@ -2,6 +2,7 @@ name: Refresh rows
 on:
   schedule:
     - cron: '30 22 * * *'   # 4:00 am in India
+    - cron: '30 10 * * *'   # 4:00 pm
   workflow_dispatch:
 permissions:
   contents: write
@@ -9,13 +10,17 @@ concurrency: refresh
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 90
+    env:
+      PLAIN_POSTERS: ${{ github.ref_name != 'main' && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
-      - run: python3 build.py
-      - run: |
+      - run: pip install pillow
+      - run: python3 build.py || (sleep 600; python3 build.py) || (sleep 1200; python3 build.py)
+      - if: always()     # keep the rows that did work
+        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs cache.json
+          git add docs cache.json lists.json
           git commit -m "Refresh rows" || exit 0
           git push

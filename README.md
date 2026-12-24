@@ -1,9 +1,13 @@
 # Family Home Rows
 
-A Stremio catalog add-on that rebuilds itself every day. It only lists titles; it has no videos or streams.
+A Stremio catalog add-on that rebuilds itself twice a day (4 am and 4 pm in India) on GitHub's servers. It only lists titles; it has no videos or streams.
 
 - Popularity and Hindi-dub information: JustWatch India
+- Every title was made in Hindi, or a streaming service in India lists it with Hindi audio; the poster carries a "Hindi audio" tag
+- Rows have no fixed length: Stremio loads the next 100 titles while scrolling
 - Titles with nudity are left out, using IMDb parents-guide votes and age ratings
 - Names and posters: Cinemeta
 
-`python3 build.py` rebuilds everything into `docs/`. It needs nothing beyond Python 3.
+`python3 build.py` rebuilds everything into `docs/`. It needs Python 3, and Pillow for the tag on the posters.
+
+If a source blocks a refresh, it tries again after 10 and 20 minutes. Rows that still fail keep their last version, and the run is marked as failed.
