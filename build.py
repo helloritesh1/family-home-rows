@@ -19,7 +19,7 @@ GENRES = {'action', 'thriller', 'comedy', 'romance', 'drama'}   # no title twice
 ADULT = {'A', 'R', 'NC-17', '18', '18+', 'TV-MA', 'S', 'X', 'R18+'}
 
 
-def get(url, body=None, tries=3):
+def get(url, body=None, tries=5):
     head = {'User-Agent': 'Mozilla/5.0 (home-rows)', 'Content-Type': 'application/json'}
     for n in range(tries):
         try:
@@ -31,10 +31,12 @@ def get(url, body=None, tries=3):
                 return {}
             if n == tries - 1:
                 raise
+            wait = 20 if e.code == 429 else 2      # asked too fast: wait properly
         except (OSError, ValueError):
             if n == tries - 1:
                 raise
-        time.sleep(2 * (n + 1))
+            wait = 2
+        time.sleep(wait * (n + 1))
 
 
 def south_script(name):
@@ -66,6 +68,7 @@ def popular(want, pages, **where):
             floor = 500 if t['kind'] == 'movie' else 30 if made_in(t, 'KR', 'CN', 'TW', 'HK', 'JP') else 200
             if (t['id'] or '').startswith('tt') and t['out'] and t['votes'] >= floor and (t['year'] or 9999) <= TODAY.year and want(t):
                 out.append(t)
+        time.sleep(0.7)
         after = p['pageInfo']['endCursor']
         if not p['pageInfo']['hasNextPage']:
             break
@@ -169,7 +172,7 @@ def write(path, data):
 def main():
     cache = json.load(open(CACHE)) if os.path.exists(CACHE) else {}
     spec, report, failed = rows(), [], []
-    with cf.ThreadPoolExecutor(4) as pool:
+    with cf.ThreadPoolExecutor(2) as pool:
         jobs = {r[0]: pool.submit(r[3]) for r in spec}
     found = {}
     for rid, *_ in spec:
