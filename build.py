@@ -12,6 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT, CACHE = os.path.join(HERE, 'docs'), os.path.join(HERE, 'cache.json')
 TODAY = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).date()
 PAGE, MIN_ROW = 100, 5      # a row has as many pages as it needs; Stremio asks for the next while scrolling
+MAX_AGE = 1800      # seconds; without it Stremio Origin shows a kept list for up to 12 hours
 SITE = 'https://helloritesh1.github.io/family-home-rows'
 GQL = '''query P($f:TitleFilter,$n:Int!,$a:String){popularTitles(country:IN,filter:$f,first:$n,after:$a,sortBy:POPULAR){
 pageInfo{endCursor hasNextPage} edges{node{objectType content(country:IN,language:"en"){title originalTitle originalReleaseYear
@@ -257,10 +258,10 @@ def tagged(m):
 
 def write_row(kind, rid, metas):
     """First page at <row>.json, the next at <row>/skip=100.json and so on, ending with an empty one."""
-    write(f'catalog/{kind}/{rid}.json', {'metas': metas[:PAGE]})
+    write(f'catalog/{kind}/{rid}.json', {'metas': metas[:PAGE], 'cacheMaxAge': MAX_AGE})
     n = PAGE
     while n - PAGE < len(metas):
-        write(f'catalog/{kind}/{rid}/skip={n}.json', {'metas': metas[n:n + PAGE]})
+        write(f'catalog/{kind}/{rid}/skip={n}.json', {'metas': metas[n:n + PAGE], 'cacheMaxAge': MAX_AGE})
         n += PAGE
     while os.path.exists(old := os.path.join(OUT, f'catalog/{kind}/{rid}/skip={n}.json')):
         os.remove(old)
