@@ -293,6 +293,10 @@ def main():
             failed.append(f'{rid}: {e}')
             found[rid] = []
     print('lists ready:', len(PAGES), 'pages,', sum(p['at'] >= NOW for p in PAGES.values()), 'read now,', round(time.time() - T0), 's', flush=True)
+    latest = {}      # a title can sit in several saved pages: what the newest one says about Hindi counts in every row
+    for p in sorted(PAGES.values(), key=lambda p: p['at']):
+        latest.update((t['id'], t) for t in p['titles'])
+    found = {rid: [latest[t['id']] for t in ts] for rid, ts in found.items()}
     deep = max(map(len, found.values()), default=0)     # the top of every row first
     titles = {ts[n]['id']: ts[n] for n in range(deep) for ts in found.values() if n < len(ts)}
 
