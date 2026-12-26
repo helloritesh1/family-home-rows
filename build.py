@@ -257,15 +257,21 @@ def tagged(m):
 
 
 def write_row(kind, rid, metas):
-    """First page at <row>.json, the next at <row>/skip=100.json and so on, ending with an empty one."""
+    """The first page at <row>.json, the next ones at <row>/skip=N.json, ending with an empty one.
+    Static files can only answer the N they were made for: Stremio goes on from 100, Stremio Origin from 16 (what a Home row starts with)."""
     write(f'catalog/{kind}/{rid}.json', {'metas': metas[:PAGE], 'cacheMaxAge': MAX_AGE})
-    n = PAGE
-    while n - PAGE < len(metas):
-        write(f'catalog/{kind}/{rid}/skip={n}.json', {'metas': metas[n:n + PAGE], 'cacheMaxAge': MAX_AGE})
-        n += PAGE
-    while os.path.exists(old := os.path.join(OUT, f'catalog/{kind}/{rid}/skip={n}.json')):
-        os.remove(old)
-        n += PAGE
+    made = set()
+    for n in (16, PAGE):
+        while True:
+            made.add(f'skip={n}.json')
+            write(f'catalog/{kind}/{rid}/skip={n}.json', {'metas': metas[n:n + PAGE], 'cacheMaxAge': MAX_AGE})
+            if n >= len(metas):
+                break
+            n += PAGE
+    folder = os.path.join(OUT, f'catalog/{kind}/{rid}')
+    for old in os.listdir(folder):
+        if old.startswith('skip=') and old not in made:
+            os.remove(os.path.join(folder, old))
 
 
 def write(path, data):
