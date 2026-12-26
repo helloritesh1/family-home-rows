@@ -1,6 +1,6 @@
 # Family Home Rows
 
-A Stremio catalog add-on that rebuilds itself twice a day (4 am and 4 pm in India) on GitHub's servers. It only lists titles; it has no videos or streams.
+A Stremio catalog add-on that rebuilds itself twice a day (shortly after midnight and midday in India, or a few hours later) on GitHub's servers. It only lists titles; it has no videos or streams.
 
 - Popularity and Hindi-dub information: JustWatch India
 - Every title was made in Hindi, or a streaming service in India lists it with Hindi audio; the poster carries a "Hindi audio" tag

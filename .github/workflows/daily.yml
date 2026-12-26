@@ -1,8 +1,8 @@
 name: Refresh rows
 on:
   schedule:
-    - cron: '30 22 * * *'   # 4:00 am in India
-    - cron: '30 10 * * *'   # 4:00 pm
+    - cron: '17 19 * * *'   # 12:47 am in India; GitHub often starts hours late
+    - cron: '17 7 * * *'    # 12:47 pm
   workflow_dispatch:
 permissions:
   contents: write
