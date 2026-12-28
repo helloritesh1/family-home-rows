@@ -3,7 +3,7 @@
 A Stremio catalog add-on that rebuilds itself twice a day (shortly after midnight and midday in India, or a few hours later) on GitHub's servers. It only lists titles; it has no videos or streams.
 
 - Popularity and Hindi-dub information: JustWatch India
-- Every title was made in Hindi, or a streaming service in India lists it with Hindi audio; the poster carries a "Hindi audio" tag
+- Every title was made in Hindi, or a streaming service in India lists it with a Hindi dub. The poster says which: "Made in Hindi" or "Hindi on JioHotstar". A dub is that service's own; other copies of the title may not have it
 - Rows have no fixed length: Stremio loads the next 100 titles while scrolling
 - Titles with nudity are left out, using IMDb parents-guide votes and age ratings
 - Names and posters: Cinemeta

@@ -6,7 +6,7 @@ Popularity and dub languages: JustWatch India. Sex & Nudity votes: IMDb's parent
 Run daily by .github/workflows/daily.yml. It remembers every list page in lists.json and re-reads only the first ones and a slice of the rest,
 so a run is small, and rows still rebuild when JustWatch refuses. A row that comes out too short keeps its last version.
 """
-import concurrent.futures as cf, datetime as dt, io, json, os, random, socket, sys, threading, time, urllib.request, urllib.error
+import concurrent.futures as cf, datetime as dt, io, json, os, random, socket, sys, threading, time, urllib.request, urllib.error, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT, CACHE = os.path.join(HERE, 'docs'), os.path.join(HERE, 'cache.json')
@@ -234,26 +234,44 @@ def shuffled(ts):
     return ts
 
 
-def tagged(m):
-    """The poster with a 'Hindi audio' tag drawn on it, made once per title. Without Pillow: the plain poster."""
+# Which service the tag names when several have the dub: subscriptions first, then the shops that rent or sell.
+FIRST = ('JioHotstar', 'Prime Video', 'Zee5', 'Sony Liv', 'MX Player', 'Crunchyroll', 'Lionsgate Play')
+SHOPS = ('Amazon Video', 'Apple TV Store', 'VI movies and tv')
+
+
+def by_use(on):
+    return sorted(on, key=lambda s: (s in SHOPS, FIRST.index(s) if s in FIRST else len(FIRST), s))
+
+
+def label(t, info):
+    """What the tag says. A dub belongs to the service that lists it: other copies of the title may not have it."""
+    return 'Made in Hindi' if info.get('lang') == 'hin' else 'Hindi on ' + by_use(t['on'])[0].strip()
+
+
+def tagged(m, text, info):
+    """The poster with its tag drawn on it, made again when the tag changes. Without Pillow: the plain poster."""
     file = os.path.join(OUT, 'poster', m['id'] + '.jpg')
     if os.environ.get('PLAIN_POSTERS'):       # test runs off the main branch
         return m['poster']
-    if not os.path.exists(file):
+    if not os.path.exists(file) or info.get('tag') != text:
         try:
             from PIL import Image, ImageDraw, ImageFont
             with urllib.request.urlopen(urllib.request.Request(m['poster'], headers={'User-Agent': 'Mozilla/5.0 (home-rows)'}), timeout=25) as r:
                 im = Image.open(io.BytesIO(r.read())).convert('RGB')
             im = im.resize((300, round(im.height * 300 / im.width)))
-            pen, font = ImageDraw.Draw(im, 'RGBA'), ImageFont.load_default(26)
-            wide = pen.textlength('Hindi audio', font=font)
+            pen, size = ImageDraw.Draw(im, 'RGBA'), 26
+            while pen.textlength(text, font=ImageFont.load_default(size)) > 252 and size > 16:
+                size -= 1
+            font = ImageFont.load_default(size)
+            wide = pen.textlength(text, font=font)
             pen.rounded_rectangle((10, 10, 34 + wide, 50), 12, fill=(12, 12, 20, 225), outline=(255, 255, 255, 90))
-            pen.text((22, 30), 'Hindi audio', font=font, fill='white', anchor='lm')
+            pen.text((22, 30), text, font=font, fill='white', anchor='lm')
             os.makedirs(os.path.dirname(file), exist_ok=True)
             im.save(file, quality=78, optimize=True)
+            info['tag'] = text
         except Exception:
             return m['poster']
-    return f"{SITE}/poster/{m['id']}.jpg"
+    return f"{SITE}/poster/{m['id']}.jpg?{zlib.crc32(text.encode()):x}"      # a new address when the tag changes: apps keep old pictures
 
 
 def write_row(kind, rid, metas):
@@ -322,14 +340,14 @@ def main():
     with cf.ThreadPoolExecutor(8) as pool:
         for n, (tt, info) in enumerate(pool.map(look, titles)):
             if info:
-                cache[tt] = info
+                cache[tt] = {'tag': cache[tt]['tag'], **info} if cache.get(tt, {}).get('tag') else info
             if n % 200 == 199:
                 save(cache)
 
     print('titles checked', round(time.time() - T0), 's', flush=True)
     names, seen = {}, set()
     for rid, kind, name, _ in spec:
-        metas, blocked = [], []
+        metas, blocked, tags = [], [], {}
         for t in found[rid]:
             info = cache.get(t['id'])
             if not info or rid in GENRES and t['id'] in seen or not country_ok(t, info, rid) or not language_ok(t, info, rid):
@@ -337,21 +355,22 @@ def main():
             if not clean(t['cert'], info['nudity'], censored(t)):
                 blocked.append(t['title'])
             elif info['meta'].get('name') and info['meta'].get('poster'):
-                where = 'Hindi audio on ' + ', '.join(t['on'][:3]) if t['on'] else 'Made in Hindi'
+                where = 'Made in Hindi' if info.get('lang') == 'hin' else 'Hindi audio on ' + ', '.join(s.strip() for s in by_use(t['on'])[:3]) + ' (other copies may not have it)'
+                tags[t['id']] = label(t, info)
                 metas.append({'id': t['id'], 'type': kind, **{k: v for k, v in info['meta'].items() if k != 'country'},
                               'description': where + '. ' + info['meta'].get('description', '')})
         if rid in GENRES:
             seen.update(m['id'] for m in metas)
         with cf.ThreadPoolExecutor(12) as pool:
-            for m, p in zip(metas, pool.map(tagged, metas)):
+            for m, p in zip(metas, pool.map(lambda m: tagged(m, tags[m['id']], cache[m['id']]), metas)):
                 m['poster'] = p
         if len(metas) >= MIN_ROW or not os.path.exists(os.path.join(OUT, f'catalog/{kind}/{rid}.json')):
             write_row(kind, rid, metas)
         report.append({'row': name, 'kind': kind, 'shown': [m['name'] for m in metas], 'blocked': blocked})
         names[rid] = {'type': kind, 'id': rid, 'name': name, 'extra': [{'name': 'skip'}]}
     write('manifest.json', {
-        'id': 'home.rows.hindi.family', 'version': '1.1.0', 'name': 'Family Home Rows',
-        'description': 'Popular in India, refreshed daily. Every title has Hindi audio on an Indian streaming service or was made in Hindi; titles with nudity are left out. Lists only, no videos.',
+        'id': 'home.rows.hindi.family', 'version': '1.2.0', 'name': 'Family Home Rows',
+        'description': 'Popular in India, refreshed daily. Every title was made in Hindi, or has a Hindi dub on the streaming service its tag names; titles with nudity are left out. Lists only, no videos.',
         'resources': ['catalog'], 'types': ['movie', 'series'], 'idPrefixes': ['tt'], 'catalogs': list(names.values())})
     open(os.path.join(OUT, '.nojekyll'), 'w').close()
     save({k: v for k, v in cache.items() if (TODAY - dt.date.fromisoformat(v['day'])).days < 90})
